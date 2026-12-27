@@ -1,78 +1,109 @@
 """Tefas Crawler
 
-Crawls public invenstment fund information from Turkey Electronic Fund Trading Platform.
+Crawls public investment fund information from Turkey Electronic Fund Trading Platform.
+
+TEFAS retired the form-encoded ``/api/DB/BindHistory*`` endpoints in 2026. This client
+uses the JSON endpoints that back https://www.tefas.gov.tr/tr/fon-verileri instead. They
+are undocumented, accept at most one month per request and allow six requests a minute.
 """
 
-import ssl
-import random
 import logging
-from datetime import datetime
-from typing import Dict, List, Optional, Union
+import random
+import threading
+import time
+from collections import deque
+from datetime import date, datetime, timedelta
+from typing import Deque, Dict, Iterator, List, Optional, Tuple, Union
 
 import pandas as pd
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.poolmanager import PoolManager
-from urllib3.util.retry import Retry
-import time
 
 from tefas.schema import BreakdownSchema, InfoSchema
 
 logger = logging.getLogger(__name__)
 
-# User-Agent pool for rotation
-USER_AGENTS = [
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
-]
+KINDS = ("YAT", "EMK", "BYF")
+
+# TEFAS rejects ranges longer than one month; February makes 28 days the safe limit.
+MAX_DAYS_PER_REQUEST = 28
+
+ROWS_PER_PAGE = 100_000
+
+# TEFAS leaks this Java exception instead of an empty list when nothing matches.
+NO_MATCH_MESSAGES = ("out of bounds", "veri bulunamadı")
+
+
+class TefasError(Exception):
+    """TEFAS could not be reached, or answered with an error."""
+
+
+class _RateLimiter:
+    """Block until a request fits in the quota of the rolling time window."""
+
+    def __init__(self, max_requests: int, period: float):
+        self.max_requests = max_requests
+        self.period = period
+        self._sent: Deque[float] = deque()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            while self._sent and now - self._sent[0] >= self.period:
+                self._sent.popleft()
+            if len(self._sent) >= self.max_requests:
+                time.sleep(self.period - (now - self._sent[0]))
+                self._sent.popleft()
+            self._sent.append(time.monotonic())
+
+
+# TEFAS counts requests per client address, so every crawler in the process shares this.
+_RATE_LIMITER = _RateLimiter(max_requests=6, period=61.0)
 
 
 class Crawler:
     """Fetch public fund information from ``https://www.tefas.gov.tr``.
 
-    Improved with rate limiting, robot detection, and better error handling.
-
     Examples:
 
     >>> tefas = Crawler()
-    >>> data = tefas.fetch(start="2020-11-20")
-    >>> data.head(1)
-           price  number_of_shares code  ... precious_metals  stock  private_sector_bond
-    0  41.302235         1898223.0  AAK  ...             0.0  31.14                 3.28
+    >>> data = tefas.fetch(start="2026-11-20")
     >>> data = tefas.fetch(name="YAC",
-    >>>                    start="2020-11-15",
-    >>>                    end="2020-11-20",
+    >>>                    start="2026-11-15",
+    >>>                    end="2026-11-20",
     >>>                    columns=["date", "code", "price"])
-    >>> data.head()
-             date code     price
-    0  2020-11-20  YAC  1.844274
-    1  2020-11-19  YAC  1.838618
-    2  2020-11-18  YAC  1.833198
-    3  2020-11-17  YAC  1.838440
-    4  2020-11-16  YAC  1.827832
     """
 
     root_url = "https://www.tefas.gov.tr"
-    detail_endpoint = "/api/DB/BindHistoryAllocation"
-    info_endpoint = "/api/DB/BindHistoryInfo"
-    
+    info_endpoint = "/api/funds/fonGnlBlgSiraliGetir"
+    detail_endpoint = "/api/funds/dagilimSiraliGetirT"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+        ),
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Origin": "https://www.tefas.gov.tr",
+        "Referer": "https://www.tefas.gov.tr/tr/fon-verileri",
+    }
+
     def __init__(
         self,
-        request_delay: float = 1.0,
+        request_delay: float = 0.0,
         max_retries: int = 5,
-        timeout: int = 30,
+        timeout: int = 60,
         base_backoff: float = 2.0,
         jitter: bool = True,
     ):
-        """Initialize the crawler with configurable rate limiting.
-        
+        """Initialize the crawler.
+
         Args:
-            request_delay: Minimum delay between requests in seconds (default: 1.0)
+            request_delay: Extra delay before each request in seconds, on top of the
+                TEFAS quota, which is always respected (default: 0.0)
             max_retries: Maximum number of retry attempts (default: 5)
-            timeout: Request timeout in seconds (default: 30)
+            timeout: Request timeout in seconds (default: 60)
             base_backoff: Base multiplier for exponential backoff (default: 2.0)
             jitter: Whether to add random jitter to backoff delays (default: True)
         """
@@ -81,65 +112,16 @@ class Crawler:
         self.timeout = timeout
         self.base_backoff = base_backoff
         self.jitter = jitter
-        self.last_request_time = 0.0
-        
-        # Rotate User-Agent
-        self.user_agent = random.choice(USER_AGENTS)
-        self.headers = {
-            "Connection": "keep-alive",
-            "X-Requested-With": "XMLHttpRequest",
-            "User-Agent": self.user_agent,
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Origin": "https://www.tefas.gov.tr",
-            "Referer": "https://www.tefas.gov.tr/TarihselVeriler.aspx",
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-origin",
-        }
-        
-        self.session = _get_session()
-        # Initial request to get cookies
-        _ = self.session.get(self.root_url, timeout=self.timeout)
-        self.cookies = self.session.cookies.get_dict()
-        
-        logger.info(f"Crawler initialized with User-Agent: {self.user_agent[:50]}...")
-
-    def _enforce_rate_limit(self):
-        """Enforce minimum delay between requests."""
-        elapsed = time.time() - self.last_request_time
-        if elapsed < self.request_delay:
-            sleep_time = self.request_delay - elapsed
-            time.sleep(sleep_time)
-        self.last_request_time = time.time()
-
-    def _calculate_backoff(self, attempt: int) -> float:
-        """Calculate exponential backoff delay with optional jitter.
-        
-        Args:
-            attempt: Current retry attempt number (0-indexed)
-            
-        Returns:
-            Delay in seconds
-        """
-        delay = self.base_backoff ** attempt
-        
-        if self.jitter:
-            # Add random jitter (±25%) to prevent thundering herd
-            jitter_amount = delay * 0.25 * (2 * random.random() - 1)
-            delay = max(0.1, delay + jitter_amount)
-        
-        return delay
+        self.session = requests.Session()
+        self.session.headers.update(self.headers)
 
     def fetch(
         self,
-        start: Union[str, datetime],
-        end: Optional[Union[str, datetime]] = None,
+        start: Union[str, date, datetime],
+        end: Optional[Union[str, date, datetime]] = None,
         name: Optional[str] = None,
         columns: Optional[List[str]] = None,
-        kind: Optional[str] = "YAT",
+        kind: str = "YAT",
     ) -> pd.DataFrame:
         """Main entry point of the public API. Get fund information.
 
@@ -148,297 +130,171 @@ class Crawler:
             end: End of the period that fund information is crawled for. (optional)
             name: Name of the fund. If not given, all funds will be returned. (optional)
             columns: List of columns to be returned. (optional)
-            kind: Type of the fund. One of `YAT`, `EMK`, or `BYF`. Defaults to `YAT`. (optional)
+            kind: Type of the fund. One of `YAT`, `EMK`, or `BYF`. Defaults to `YAT`.
                 - `YAT`: Securities Mutual Funds
                 - `EMK`: Pension Funds
                 - `BYF`: Exchange Traded Funds
 
         Returns:
-            A pandas DataFrame where each row is the information for a fund.
+            A pandas DataFrame where each row is the information for a fund on a day.
+            It is empty when TEFAS has no data for the period, such as on a holiday.
 
         Raises:
-            ValueError if date format is wrong.
-        """  # noqa
-        assert kind in [
-            "YAT",
-            "EMK",
-            "BYF",
-        ], "`kind` should be one of `YAT`, `EMK`, or `BYF`"
-        start_date = _parse_date(start)
-        end_date = _parse_date(end or start)
-        data = {
-            "fontip": kind,
-            "bastarih": start_date,
-            "bittarih": end_date,
-            "fonkod": name.upper() if name else "",
-        }
-
-        # General info pane
-        info_schema = InfoSchema(many=True)
-        info = self._do_post(self.info_endpoint, data)
-        info = info_schema.load(info)
-        info = pd.DataFrame(info, columns=info_schema.fields.keys())
-
-        # Portfolio breakdown pane
-        detail_schema = BreakdownSchema(many=True)
-        detail = self._do_post(self.detail_endpoint, data)
-        detail = detail_schema.load(detail)
-        detail = pd.DataFrame(detail, columns=detail_schema.fields.keys())
-
-        # Merge two panes
-        merged = pd.merge(info, detail, on=["code", "date"])
-
-        # Return only desired columns
-        merged = merged[columns] if columns else merged
-
-        return merged
-
-    def _do_post(
-        self, 
-        endpoint: str, 
-        data: Dict[str, str], 
-        attempt: int = 0
-    ) -> Dict[str, str]:
-        """Make POST request with rate limiting, retry logic, and error handling.
-        
-        Args:
-            endpoint: API endpoint path
-            data: POST data payload
-            attempt: Current retry attempt (0-indexed)
-            
-        Returns:
-            Response data dictionary
-            
-        Raises:
-            requests.exceptions.RequestException: On network errors
-            ValueError: On invalid response format
-            Exception: On rate limiting or robot check failures
+            ValueError if the date format is wrong or `start` is after `end`.
+            TefasError if TEFAS can't be reached or answers with an error.
         """
-        # Enforce rate limit before request
-        self._enforce_rate_limit()
-        
-        try:
-            response = self.session.post(
-                url=f"{self.root_url}{endpoint}",
-                data=data,
-                cookies=self.cookies,
-                headers=self.headers,
-                timeout=self.timeout,
-            )
-            
-            # Check HTTP status code
-            if response.status_code == 429:
-                # Too Many Requests - rate limited
-                retry_after = int(response.headers.get("Retry-After", 60))
-                logger.warning(
-                    f"Rate limited (429). Retry-After: {retry_after}s. "
-                    f"Attempt {attempt + 1}/{self.max_retries + 1}"
-                )
-                if attempt < self.max_retries:
-                    time.sleep(retry_after)
-                    return self._do_post(endpoint, data, attempt + 1)
-                else:
-                    raise Exception(
-                        f"Rate limited. Max attempts ({self.max_retries + 1}) reached. "
-                        f"Please wait {retry_after} seconds before trying again."
-                    )
-            
-            elif response.status_code == 403:
-                # Forbidden - possible robot check
-                logger.warning(
-                    f"Forbidden (403) - possible robot check. "
-                    f"Attempt {attempt + 1}/{self.max_retries + 1}"
-                )
-                if attempt < self.max_retries:
-                    backoff = self._calculate_backoff(attempt)
-                    logger.info(f"Waiting {backoff:.2f} seconds before retry...")
-                    time.sleep(backoff)
-                    # Rotate User-Agent on retry
-                    self.user_agent = random.choice(USER_AGENTS)
-                    self.headers["User-Agent"] = self.user_agent
-                    # Refresh session and cookies
-                    self.session = _get_session()
-                    _ = self.session.get(self.root_url, timeout=self.timeout)
-                    self.cookies = self.session.cookies.get_dict()
-                    return self._do_post(endpoint, data, attempt + 1)
-                else:
-                    raise Exception(
-                        "Forbidden (403) - possible robot check. "
-                        "Max attempts reached. Please try again later."
-                    )
-            
-            elif response.status_code == 503:
-                # Service Unavailable
-                logger.warning(
-                    f"Service unavailable (503). Attempt {attempt + 1}/{self.max_retries + 1}"
-                )
-                if attempt < self.max_retries:
-                    backoff = self._calculate_backoff(attempt)
-                    logger.info(f"Waiting {backoff:.2f} seconds before retry...")
-                    time.sleep(backoff)
-                    return self._do_post(endpoint, data, attempt + 1)
-                else:
-                    raise Exception("Service unavailable. Max attempts reached.")
-            
-            elif not response.ok:
-                # Other HTTP errors
-                response.raise_for_status()
-            
-            # Check if response is HTML (robot check page) or contains rate limiting message
-            response_text = response.text.lower()
-            is_html_response = response.headers.get('Content-Type', '').startswith('text/html')
-            is_rate_limit_message = any(keyword in response_text for keyword in [
-                'rate limit', 'rate limiting', 'robot check', 'too many requests',
-                'stuck at rate limiting', 'blocked', 'captcha', 'access denied'
-            ])
-            
-            if is_html_response or is_rate_limit_message:
-                logger.warning(
-                    f"Received HTML response or rate limiting message (possible robot check). "
-                    f"Attempt {attempt + 1}/{self.max_retries + 1}"
-                )
-                if attempt < self.max_retries:
-                    backoff = self._calculate_backoff(attempt)
-                    logger.info(f"Waiting {backoff:.2f} seconds before retry...")
-                    time.sleep(backoff)
-                    # Rotate User-Agent and refresh session
-                    self.user_agent = random.choice(USER_AGENTS)
-                    self.headers["User-Agent"] = self.user_agent
-                    self.session = _get_session()
-                    _ = self.session.get(self.root_url, timeout=self.timeout)
-                    self.cookies = self.session.cookies.get_dict()
-                    return self._do_post(endpoint, data, attempt + 1)
-                else:
-                    raise Exception(
-                        "Rate limiting or robot check detected. "
-                        "Max attempts reached. Please try again later."
-                    )
-            
-            # Parse JSON response
-            try:
-                json_response = response.json()
-            except ValueError as e:
-                logger.error(f"Invalid JSON response: {response.text[:200]}")
-                if attempt < self.max_retries:
-                    backoff = self._calculate_backoff(attempt)
-                    logger.info(f"Retrying after {backoff:.2f} seconds...")
-                    time.sleep(backoff)
-                    return self._do_post(endpoint, data, attempt + 1)
-                else:
-                    raise ValueError(f"Invalid JSON response after {self.max_retries + 1} attempts: {e}")
-            
-            # Check if response contains data
-            data_dict = json_response.get("data", {})
-            if not data_dict:
-                logger.warning("Empty data in response")
-                # Empty data might be valid (no funds found), but log it
-                if isinstance(data_dict, dict) and len(data_dict) == 0:
-                    logger.info("Response data is empty dict (might be valid)")
-            
-            return data_dict
-            
-        except requests.exceptions.Timeout:
-            logger.warning(f"Request timeout. Attempt {attempt + 1}/{self.max_retries + 1}")
-            if attempt < self.max_retries:
-                backoff = self._calculate_backoff(attempt)
-                logger.info(f"Retrying after {backoff:.2f} seconds...")
-                time.sleep(backoff)
-                return self._do_post(endpoint, data, attempt + 1)
-            else:
-                raise Exception(f"Request timeout after {self.max_retries + 1} attempts")
-        
-        except requests.exceptions.ConnectionError as e:
-            logger.warning(f"Connection error: {e}. Attempt {attempt + 1}/{self.max_retries + 1}")
-            if attempt < self.max_retries:
-                backoff = self._calculate_backoff(attempt)
-                logger.info(f"Retrying after {backoff:.2f} seconds...")
-                time.sleep(backoff)
-                return self._do_post(endpoint, data, attempt + 1)
-            else:
-                raise Exception(f"Connection error after {self.max_retries + 1} attempts: {e}")
-        
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Request exception: {e}. Attempt {attempt + 1}/{self.max_retries + 1}")
-            if attempt < self.max_retries:
-                backoff = self._calculate_backoff(attempt)
-                logger.info(f"Retrying after {backoff:.2f} seconds...")
-                time.sleep(backoff)
-                return self._do_post(endpoint, data, attempt + 1)
-            else:
-                raise
+        if kind not in KINDS:
+            raise ValueError("`kind` should be one of `YAT`, `EMK`, or `BYF`")
+        start_date = _parse_date(start)
+        end_date = _parse_date(end) if end else start_date
+        if start_date > end_date:
+            raise ValueError("`start` should not be after `end`")
 
-def _parse_date(date: Union[str, datetime]) -> str:
-    if isinstance(date, datetime):
-        formatted = datetime.strftime(date, "%d.%m.%Y")
-    elif isinstance(date, str):
+        info_rows: List[dict] = []
+        detail_rows: List[dict] = []
+        for window_start, window_end in _split_range(start_date, end_date):
+            rows = self._fetch_rows(
+                self.info_endpoint, kind, window_start, window_end, name
+            )
+            if not rows:
+                continue
+            info_rows.extend(rows)
+            detail_rows.extend(
+                self._fetch_rows(
+                    self.detail_endpoint, kind, window_start, window_end, name
+                )
+            )
+
+        info = _to_frame(InfoSchema(many=True), info_rows)
+        detail = _to_frame(BreakdownSchema(many=True), detail_rows)
+
+        # A price without a breakdown is still a price, so keep it.
+        merged = pd.merge(info, detail, on=["code", "date"], how="left")
+        breakdown_columns = [c for c in detail.columns if c not in ("code", "date")]
+        merged[breakdown_columns] = (
+            merged[breakdown_columns].astype("float64").fillna(0.0)
+        )
+
+        return merged[columns] if columns else merged
+
+    def _fetch_rows(
+        self, endpoint: str, kind: str, start: date, end: date, name: Optional[str]
+    ) -> List[dict]:
+        rows: List[dict] = []
+        while True:
+            page = self._do_post(
+                endpoint,
+                {
+                    "fonTipi": kind,
+                    "fonKodu": name.upper() if name else None,
+                    "fonKod": name.upper() if name else None,  # what detail_endpoint reads
+                    "aramaMetni": None,
+                    "fonTurKod": None,
+                    "fonGrubu": None,
+                    "sfonTurKod": None,
+                    "fonTurAciklama": None,
+                    "kurucuKod": None,
+                    "basTarih": start.strftime("%Y%m%d"),
+                    "bitTarih": end.strftime("%Y%m%d"),
+                    "basSira": len(rows) + 1,
+                    "bitSira": len(rows) + ROWS_PER_PAGE,
+                    "dil": "TR",
+                },
+            )
+            rows.extend(page)
+            if len(page) < ROWS_PER_PAGE:
+                return rows
+
+    def _do_post(self, endpoint: str, payload: Dict[str, object]) -> List[dict]:
+        """POST to TEFAS within its quota, retrying temporary failures."""
+        for attempt in range(self.max_retries + 1):
+            if self.request_delay:
+                time.sleep(self.request_delay)
+            _RATE_LIMITER.acquire()
+
+            wait = self._calculate_backoff(attempt)
+            try:
+                response = self.session.post(
+                    f"{self.root_url}{endpoint}", json=payload, timeout=self.timeout
+                )
+                if response.status_code == 429:
+                    wait = _seconds_until_reset(response)
+                    problem = "rate limited (429)"
+                elif response.status_code >= 500:
+                    problem = f"server error ({response.status_code})"
+                elif not response.ok:
+                    raise TefasError(f"{endpoint} answered {response.status_code}")
+                else:
+                    return _parse_body(endpoint, response.json())
+            except ValueError:
+                # TEFAS sends an empty or HTML body with status 200 when overloaded.
+                problem = "response is not JSON"
+            except requests.RequestException as exc:
+                problem = f"{type(exc).__name__}: {exc}"
+
+            if attempt < self.max_retries:
+                logger.warning(
+                    "%s: %s, retrying in %.0f s (%d/%d)",
+                    endpoint,
+                    problem,
+                    wait,
+                    attempt + 1,
+                    self.max_retries,
+                )
+                time.sleep(wait)
+
+        raise TefasError(
+            f"{endpoint} failed after {self.max_retries + 1} attempts: {problem}"
+        )
+
+    def _calculate_backoff(self, attempt: int) -> float:
+        delay = self.base_backoff**attempt
+        return delay * random.uniform(0.75, 1.25) if self.jitter else delay
+
+
+def _parse_body(endpoint: str, body: dict) -> List[dict]:
+    message = body.get("errorMessage")
+    if message and any(text in message.lower() for text in NO_MATCH_MESSAGES):
+        return []
+    if message or body.get("errorCode"):
+        raise TefasError(f"{endpoint}: {message} (code: {body.get('errorCode')})")
+    if "resultList" not in body:
+        raise TefasError(f"{endpoint}: `resultList` is missing, the API has changed")
+    return body["resultList"] or []
+
+
+def _seconds_until_reset(response: requests.Response) -> float:
+    for header in ("ratelimit-reset", "Retry-After"):
+        value = response.headers.get(header, "")
+        if value.isdigit():
+            return int(value) + 1
+    return 30
+
+
+def _to_frame(schema, rows: List[dict]) -> pd.DataFrame:
+    return pd.DataFrame(schema.load(rows), columns=list(schema.fields.keys()))
+
+
+def _split_range(start: date, end: date) -> Iterator[Tuple[date, date]]:
+    while start <= end:
+        window_end = min(start + timedelta(days=MAX_DAYS_PER_REQUEST - 1), end)
+        yield start, window_end
+        start = window_end + timedelta(days=1)
+
+
+def _parse_date(value: Union[str, date, datetime]) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
         try:
-            parsed = datetime.strptime(date, "%Y-%m-%d")
+            return datetime.strptime(value, "%Y-%m-%d").date()
         except ValueError as exc:
             raise ValueError(
                 "Date string format is incorrect. It should be `YYYY-MM-DD`"
             ) from exc
-        else:
-            formatted = datetime.strftime(parsed, "%d.%m.%Y")
-    else:
-        raise ValueError(
-            "`date` should be a string like 'YYYY-MM-DD' "
-            "or a `datetime.datetime` object."
-        )
-    return formatted
-
-
-def _get_session() -> requests.Session:
-    """
-    Create and return a custom requests session with optimized settings.
-
-    This function configures a custom SSL context to use the `OP_LEGACY_SERVER_CONNECT`
-    option, which allows for legacy server connections, addressing specific issues
-    with OpenSSL 3.0.0.
-
-    The custom session uses a custom HTTP adapter that incorporates this modified
-    SSL context for the session's connections, along with optimized connection pooling.
-
-    This approach is based on solutions found at:
-    - https://stackoverflow.com/questions/71603314/ssl-error-unsafe-legacy-renegotiation-disabled/
-    - https://github.com/urllib3/urllib3/issues/2653
-    """
-
-    class CustomHttpAdapter(HTTPAdapter):
-        def __init__(self, ssl_context=None, **kwargs):
-            self.ssl_context = ssl_context
-            super().__init__(**kwargs)
-
-        def init_poolmanager(
-            self, connections, maxsize, block=False
-        ):  # pylint: disable=arguments-differ
-            self.poolmanager = PoolManager(
-                num_pools=connections,
-                maxsize=maxsize,
-                block=block,
-                ssl_context=self.ssl_context,
-            )
-    
-    # Configure retry strategy (we handle retries manually, but this is for urllib3)
-    retry_strategy = Retry(
-        total=0,  # We handle retries manually
-        backoff_factor=0,
-        status_forcelist=[429, 500, 502, 503, 504],
+    raise ValueError(
+        "`date` should be a string like 'YYYY-MM-DD', "
+        "a `datetime.date` or a `datetime.datetime` object."
     )
-    
-    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
-    ctx.options |= 0x4  # OP_LEGACY_SERVER_CONNECT
-    
-    session = requests.Session()
-    
-    # Mount custom SSL adapter
-    session.mount("https://", CustomHttpAdapter(ctx))
-    
-    # Configure connection pooling with retry strategy
-    adapter = HTTPAdapter(
-        pool_connections=10,
-        pool_maxsize=20,
-        max_retries=retry_strategy,
-    )
-    session.mount("https://", adapter)
-    
-    return session

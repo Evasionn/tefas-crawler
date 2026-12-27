@@ -6,7 +6,9 @@
 [![Package Status](https://img.shields.io/pypi/status/tefas-crawler)](https://pypi.org/project/tefas-crawler)
 [![CI Build](https://github.com/burakyilmaz321/tefas-crawler/workflows/Python%20package/badge.svg)](https://github.com/burakyilmaz321/tefas-crawler/actions)
 
-Crawl public invenstment fund information from [Turkey Electronic Fund Trading Platform](https://fundturkey.com.tr) (TEFAS) with ease.
+Crawl public invenstment fund information from [Turkey Electronic Fund Trading Platform](https://www.tefas.gov.tr) (TEFAS) with ease.
+
+TEFAS replaced its `BindHistory*` endpoints with a JSON API in 2026, and this version uses the new one. The API allows six requests a minute, and the crawler waits when it has to. One call to `fetch` makes two requests per 28 days of data, whether it asks for one fund or for all of them.
 
 # Installation
 
@@ -52,7 +54,7 @@ data = tefas.fetch(start="2020-11-15", end="2020-11-20", name="YAC", columns=["c
 
 ## Data Schema
 
-As of today, we support the following data schema from [Tefas](http://www.fundturkey.com.tr):
+As of today, we support the following data schema from [Tefas](https://www.tefas.gov.tr):
 
 | Column                                         | Description                                                | Type |
 |------------------------------------------------|------------------------------------------------------------|---|
